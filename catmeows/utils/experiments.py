@@ -9,6 +9,10 @@ from .models import DEVICE
 
 
 def predict_probabilities(net, clips):
+    """One row per item in clips: a meow (tensor), or the average over a session (list)."""
+    if isinstance(clips, list):
+        return np.stack([predict_probabilities(net, meows).mean(axis=0) for meows in clips])
+
     net = net.to(DEVICE)
     net.eval()
     all_probabilities = []

@@ -91,11 +91,7 @@ class Block5Net(nn.Module):
         return self.head(summary)         # (batch, 3)
 
 
-def train_model(net, clips, targets, train, epochs=15):
-    """Train on the given rows and return the trained model."""
-    net = net.to(DEVICE)
-    train = torch.as_tensor(train)
-
+def prepare_training(net, targets, train):
     # new head: bigger steps. PANN's block 5 (if unfrozen): smaller steps
     parameter_groups = [{"params": net.head.parameters(), "lr": 1e-3}]
     block5_parameters = [p for p in net.block5.parameters() if p.requires_grad]
@@ -106,7 +102,15 @@ def train_model(net, clips, targets, train, epochs=15):
     # mistakes on rarer situations count more
     counts = torch.bincount(targets[train], minlength=3)
     class_weights = len(train) / (3 * counts)
-    loss_func = nn.CrossEntropyLoss(weight=class_weights.to(DEVICE))
+    return optimizer, class_weights.to(DEVICE)
+
+
+def train_model(net, clips, targets, train, epochs=15):
+    """Train on single meows and return the trained model."""
+    net = net.to(DEVICE)
+    train = torch.as_tensor(train)
+    optimizer, class_weights = prepare_training(net, targets, train)
+    loss_func = nn.CrossEntropyLoss(weight=class_weights)
 
     for epoch in range(1, epochs + 1):
         net.train()
@@ -119,6 +123,44 @@ def train_model(net, clips, targets, train, epochs=15):
 
             scores = net(batch)
             loss = loss_func(scores, answers)
+
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            losses.append(loss.item())
+
+        if epoch % 5 == 0:
+            print(f"  epoch {epoch}: loss {np.mean(losses):.3f}")
+
+    return net
+
+
+def train_on_sessions(net, clips, targets, train, epochs=15):
+    """Train on whole sessions: predict each meow, average per session, compare with the label."""
+    net = net.to(DEVICE)
+    train = torch.as_tensor(train)
+    optimizer, class_weights = prepare_training(net, targets, train)
+    loss_func = nn.NLLLoss(weight=class_weights)
+
+    for epoch in range(1, epochs + 1):
+        net.train()
+        shuffled_sessions = train[torch.randperm(len(train))]
+        losses = []
+
+        for batch_sessions in shuffled_sessions.split(4):
+            # 4 random meows from each session, repeats allowed
+            batch = []
+            for session in batch_sessions:
+                meows = clips[session]                              # (?, 32000)
+                picked = torch.randint(len(meows), (4,))
+                batch.append(meows[picked])                         # (4, 32000)
+            batch = torch.stack(batch).to(DEVICE)                   # (4 sessions, 4 meows, 32000)
+            answers = targets[batch_sessions].to(DEVICE)            # (4,)
+
+            scores = net(batch.flatten(0, 1))                       # (16, 3)
+            probabilities = torch.softmax(scores, dim=1)
+            averaged = probabilities.reshape(-1, 4, 3).mean(dim=1)  # (4, 3)
+            loss = loss_func(torch.log(averaged + 1e-8), answers)
 
             optimizer.zero_grad()
             loss.backward()

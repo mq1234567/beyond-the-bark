@@ -8,14 +8,26 @@ from sklearn.metrics import balanced_accuracy_score, recall_score
 SITUATIONS = np.array(["brushing", "food", "isolation"])
 
 
-def evaluate(names, targets, folds, save_folder):
-    """Print one score table for all named experiments, then each one's mistakes."""
+def average_per_session(probabilities, session_clips):
+    # meows are saved in file order, so each session is a block of neighbouring rows
+    session_ends = np.cumsum([len(meows) for meows in session_clips])
+    blocks = np.split(probabilities, session_ends[:-1], axis=1)
+    return np.stack([block.mean(axis=1) for block in blocks], axis=1)     # (folds, sessions, 3)
+
+
+def evaluate(names, targets, folds, save_folder, session_clips=None):
+    """Print one score table for all named experiments, then each one's mistakes.
+
+    With session_clips, models saved with one answer per meow are scored per session too.
+    """
     answers = np.asarray(targets)
     rows = []
     mistakes = {}
 
     for name in names:
         probabilities = np.load(Path(save_folder) / name / "probabilities.npy")
+        if probabilities.shape[1] != len(answers):
+            probabilities = average_per_session(probabilities, session_clips)
         predictions = np.empty(len(answers), dtype=int)
         training_scores = []
 
