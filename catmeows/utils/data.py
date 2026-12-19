@@ -1,4 +1,4 @@
-"""Load the CatMeows clips, one meow at a time or grouped by recording session."""
+import re
 from pathlib import Path
 
 import librosa
@@ -6,60 +6,79 @@ import numpy as np
 import torch
 from sklearn.model_selection import StratifiedGroupKFold
 
-DATA = Path.home() / "Downloads/CatMeows_dataset/dataset"
-SITUATION_NUMBERS = {"B": 0, "F": 1, "I": 2}     # brushing, food, isolation
-LENGTH = 4 * 8000                                # 4 seconds at 8 kHz
+SAMPLE_RATE = 8000
+CLIP_SAMPLES = 4 * SAMPLE_RATE     # every clip becomes 4 seconds: short ones repeat, long ones are cut
+PITCH_STYLES = {"much_lower": -4, "lower": -2, "higher": 2, "much_higher": 4}     # semitones
 
 
-def load_catmeow_single_meow(pitch=0):
-    """Every meow on its own. pitch shifts all clips by that many semitones.
+# ==================== CatMeows ====================
 
-    clips    tensor (440, 32000)
-    targets  tensor (440,)
-    folds    5 pairs of (train rows, test rows), with no cat in both
+CATMEOW_PATH = Path.home() / "Downloads/CatMeows_dataset/dataset"
+
+
+def load_catmeow(format="single_meow", path=CATMEOW_PATH):
+    """Returns clips, targets (0 = brushing, 1 = food, 2 = isolation) and 5 (train, test) folds.
+
+    single_meow:    clips (440, 32000), targets (440,)
+    whole_session:  clips list of 102 tensors (meows, 32000), targets (102,)
     """
-    clips = []
-    targets = []
-    cat_ids = []
+    assert format in ("single_meow", "whole_session")
+    files = sorted(path.glob("*.wav"))     # named situation_cat_breed_sex_owner_session+number
 
-    for path in sorted(DATA.glob("*.wav")):
-        situation, cat_id = path.name.split("_")[:2]
-        waveform, _ = librosa.load(path, sr=8000)
-        if pitch != 0:
-            waveform = librosa.effects.pitch_shift(waveform, sr=8000, n_steps=pitch, n_fft=512)
+    clips = torch.stack([
+        torch.from_numpy(np.resize(librosa.load(file, sr=SAMPLE_RATE)[0], CLIP_SAMPLES)) for file in files])
+    targets = torch.tensor(["BFI".index(file.name[0]) for file in files])
 
-        clips.append(np.resize(waveform, LENGTH))     # repeat short clips to fill 4 seconds
-        targets.append(SITUATION_NUMBERS[situation])
-        cat_ids.append(cat_id)
-
+    # no cat is in both train and test
+    cats = [file.name.split("_")[1] for file in files]
     splitter = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=0)
-    folds = list(splitter.split(clips, targets, groups=cat_ids))
+    folds = list(splitter.split(clips, targets, cats))
 
-    return torch.from_numpy(np.stack(clips)), torch.tensor(targets), folds
+    if format == "whole_session":
+        sessions = [file.stem[:-2] for file in files]
+        _, first_meow, meow_count = np.unique(sessions, return_index=True, return_counts=True)
+        clips = list(clips.split(meow_count.tolist()))
+        targets = targets[first_meow]
+        folds = [(np.where(np.isin(first_meow, train))[0], np.where(np.isin(first_meow, test))[0])
+                 for train, test in folds]
+
+    return clips, targets, folds
 
 
-def load_catmeow_whole_session(pitch=0):
-    """Meows grouped by recording session, with the same test cats in each fold.
+def augment_catmeow(clips, style="higher"):
+    """Pitch-shifted copy of the clips from load_catmeow, in the same format."""
+    shifted = [torch.from_numpy(librosa.effects.pitch_shift(
+        clip.numpy(), sr=SAMPLE_RATE, n_steps=PITCH_STYLES[style], n_fft=512)) for clip in clips]
+    return shifted if isinstance(clips, list) else torch.stack(shifted)
 
-    clips    list of 102 tensors, each (number of meows, 32000)
-    targets  tensor (102,)
-    folds    5 pairs of (train sessions, test sessions), with no cat in both
-    """
-    clips, targets, folds = load_catmeow_single_meow(pitch)
 
-    session_of_clip = np.array([path.stem[:-2] for path in sorted(DATA.glob("*.wav"))])
-    sessions = np.unique(session_of_clip)
+# ==================== CatSound ====================
 
-    session_clips = []
-    session_targets = []
-    for session in sessions:
-        rows = np.where(session_of_clip == session)[0]
-        session_clips.append(clips[rows])
-        session_targets.append(targets[rows[0]])
+CATSOUND_PATH = Path.home() / "Downloads/NAYA_DATA_AUG1X"
+CATSOUND_MOODS = ["Angry", "Defence", "Fighting", "Happy", "HuntingMind",
+                  "Mating", "MotherCall", "Paining", "Resting", "Warning"]
 
-    session_folds = []
-    for train, test in folds:
-        is_test = np.isin(sessions, session_of_clip[test])
-        session_folds.append((np.where(~is_test)[0], np.where(is_test)[0]))
 
-    return session_clips, torch.stack(session_targets), session_folds
+def load_catsound(path=CATSOUND_PATH):
+    """Returns clips (2961, 32000), targets (2961,) as positions in CATSOUND_MOODS, and 5 (train, test) folds."""
+    files = sorted(file for file in path.glob("*/*.mp3") if "_aug" not in file.name)     # originals only
+
+    clips = torch.stack([
+        torch.from_numpy(np.resize(librosa.load(file, sr=SAMPLE_RATE)[0], CLIP_SAMPLES)) for file in files])
+    targets = torch.tensor([CATSOUND_MOODS.index(file.parent.name) for file in files])
+
+    # no cat ids here, but neighbouring numbers are often the same cat, so keep blocks of 20 together
+    blocks = []
+    for file in files:
+        series, number = re.match(r"(\D*)(\d*)", file.stem).groups()     # cat_youtube0041 -> cat_youtube, 0041
+        blocks.append(f"{series.lower()} {int(number or 0) // 20}")
+    splitter = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=0)
+    folds = list(splitter.split(clips, targets, blocks))
+
+    return clips, targets, folds
+
+
+def augment_catsound(clips, style="higher"):
+    """Pitch-shifted copy of the clips from load_catsound."""
+    return torch.stack([torch.from_numpy(librosa.effects.pitch_shift(
+        clip.numpy(), sr=SAMPLE_RATE, n_steps=PITCH_STYLES[style], n_fft=512)) for clip in clips])
